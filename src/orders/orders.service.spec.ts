@@ -9,6 +9,13 @@ import { OrdersService } from './orders.service.js';
 
 const OLD = new Date(Date.now() - 26 * 60 * 60 * 1000);
 
+/** Gateways and Biteship switched on, as in production. */
+const PRODUCTION: Record<string, string> = { PAYMENT_MODE: 'production', SHIPPING_MODE: 'production' };
+const configOf = (env: Record<string, string> = PRODUCTION) => ({
+  get: vi.fn((key: string) => env[key]),
+  getOrThrow: vi.fn(() => 'http://fe'),
+});
+
 /** Just enough Prisma for the expiry and webhook flows, backed by one order. */
 const setup = () => {
   const order = {
@@ -92,7 +99,9 @@ const setup = () => {
     { current: mayar, get: () => mayar } as never,
     {} as never,
     mail as never,
-    { get: vi.fn(), getOrThrow: vi.fn(() => 'http://fe') } as never,
+    configOf() as never,
+    {} as never,
+    {} as never,
   );
   return { service, mayar, mail, prisma, order, logs, stock: () => stock };
 };
@@ -330,7 +339,9 @@ describe('OrdersService.checkout payment', () => {
       { current: mayar } as never,
       fx as never,
       { sendInBackground: vi.fn() } as never,
-      { get: vi.fn(), getOrThrow: vi.fn(() => 'http://fe') } as never,
+      configOf() as never,
+      {} as never,
+      {} as never,
     );
     return { service, shipping, mayar, prisma };
   };
@@ -463,7 +474,9 @@ describe('OrdersService.ship', () => {
       {} as never,
       {} as never,
       { sendInBackground: vi.fn() } as never,
-      { get: vi.fn(), getOrThrow: vi.fn(() => 'http://fe') } as never,
+      configOf() as never,
+      {} as never,
+      {} as never,
     );
     return { service, biteship, update };
   };
@@ -531,7 +544,8 @@ describe('OrdersService.expireStaleOrders', () => {
 
     const { where } = (prisma.order.findMany.mock.calls as unknown as [[{ where: any }]])[0][0];
     expect(where.status).toBe(OrderStatus.PENDING_PAYMENT);
-    const age = Date.now() - (where.createdAt.lt as Date).getTime();
+    const gatewayRule = where.OR.find((r: any) => r.paymentDueAt === null);
+    const age = Date.now() - (gatewayRule.createdAt.lt as Date).getTime();
     expect(age).toBeGreaterThanOrEqual(12 * 60 * 1000 - 1000);
     expect(age).toBeLessThanOrEqual(12 * 60 * 1000 + 1000);
   });

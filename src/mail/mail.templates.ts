@@ -150,7 +150,11 @@ const sources = {
 
   'order-placed': layout(`
     <p>Hi {{customerName}},</p>
+    {{#if manual}}
+    <p>Thanks for your order! Transfer the amount below before <b>{{dueAt}}</b>, then upload your transfer receipt on the order page. After that the order expires automatically.</p>
+    {{else}}
     <p>Thanks for your order! Complete your payment within <b>{{paymentMinutes}} minutes</b> to secure your items. After that the order expires automatically.</p>
+    {{/if}}
     <p>Order number: <b>{{orderNo}}</b></p>
     <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:14px">
       {{#each items}}
@@ -163,7 +167,18 @@ const sources = {
       <tr><td style="padding:8px 0;border-top:2px solid #000;font-weight:bold">Total</td><td align="right" style="padding:8px 0;border-top:2px solid #000;font-weight:bold;white-space:nowrap">{{total}}</td></tr>
       {{#if chargedIdr}}<tr><td colspan="2" style="font-size:12px;color:#777">Charged as {{chargedIdr}}</td></tr>{{/if}}
     </table>
+    {{#if manual}}
+    <p style="margin-top:24px"><b>Transfer to one of these accounts</b></p>
+    <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:14px">
+      {{#each accounts}}
+      <tr><td style="padding:8px 8px 8px 0;border-bottom:1px solid #e5e5e5"><b>{{provider}}</b> {{number}}<br/><span style="font-size:12px;color:#777">{{holder}}</span></td><td align="right" style="padding:8px 0;border-bottom:1px solid #e5e5e5;white-space:nowrap"><b>{{amount}}</b></td></tr>
+      {{/each}}
+    </table>
+    <p style="font-size:12px;color:#777">Transfer the exact amount so we can match your payment. Questions? Reply in the chat on the order page{{#if whatsappUrl}}, <a href="{{whatsappUrl}}" style="color:#111">WhatsApp us</a>{{/if}}{{#if storeEmail}} or email <a href="mailto:{{storeEmail}}" style="color:#111">{{storeEmail}}</a>{{/if}}.</p>
+    <p style="margin-top:24px">${button('{{payUrl}}', 'Upload Receipt')}</p>
+    {{else}}
     <p style="margin-top:24px">${button('{{payUrl}}', 'Pay Now')}</p>
+    {{/if}}
     <p style="font-size:12px;color:#777">Changed your mind, or want a different payment method? <a href="{{cancelUrl}}" style="color:#111">Cancel this order</a>. Your items go back to your cart so you can check out again.</p>`),
 
   'order-status': layout(`
@@ -172,6 +187,19 @@ const sources = {
     {{#if note}}<p>{{note}}</p>{{/if}}
     {{#if waybill}}<p>Courier: {{courierName}}<br/>Tracking number: <b>{{waybill}}</b>{{#if trackingUrl}}<br/><a href="{{trackingUrl}}">Track with courier</a>{{/if}}</p>{{/if}}
     <p>${button('{{trackUrl}}', 'Track Order')}</p>`),
+
+  // Buyer action the admins have to look at (payment proof, chat message)
+  'admin-notice': layout(`
+    <p><b>{{title}}</b></p>
+    <p>Order <b>{{orderNo}}</b> from {{customerName}} ({{customerEmail}}).</p>
+    {{#if note}}<p>{{note}}</p>{{/if}}
+    <p>${button('{{adminUrl}}', 'Open Order')}</p>`),
+
+  // The message itself stays in the app; the email only says there is one
+  'order-message': layout(`
+    <p>Hi {{customerName}},</p>
+    <p>You have a new message from {{appName}} about order <b>{{orderNo}}</b>.</p>
+    <p>${button('{{trackUrl}}', 'Read Message')}</p>`),
 } as const;
 
 export type MailTemplate = keyof typeof sources;

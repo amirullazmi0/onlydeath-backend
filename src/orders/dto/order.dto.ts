@@ -1,5 +1,6 @@
 import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
   ArrayMinSize,
   IsArray,
   IsEmail,
@@ -9,8 +10,10 @@ import {
   IsOptional,
   IsString,
   IsUrl,
+  IsUUID,
   Matches,
   MaxLength,
+  ValidateIf,
   MinLength,
   ValidateNested,
 } from 'class-validator';
@@ -143,4 +146,65 @@ export class ManualShipDto {
   @IsOptional()
   @IsUrl()
   shipping_document_url?: string;
+}
+
+/** Buyer uploads a transfer receipt (multipart: these fields + file). */
+export class PaymentProofDto extends TrackQueryDto {
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  note?: string;
+}
+
+/** The receipt the admin looked at (null: none), so a replaced one is not judged by mistake */
+class ReviewedProofDto {
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  seen_proof_url?: string | null;
+}
+
+export class ApprovePaymentDto extends ReviewedProofDto {
+  /** Bank reference or mutation note the admin matched the transfer with */
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(255)
+  reference?: string;
+}
+
+export class DeclinePaymentDto extends ReviewedProofDto {
+  @Transform(trim)
+  @IsString()
+  @MinLength(5)
+  @MaxLength(500)
+  reason: string;
+}
+
+export const MESSAGE_MAX_LENGTH = 2000;
+
+/** Body may be empty when a file is attached; the service checks that one of them is there. */
+export class AdminMessageDto {
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(MESSAGE_MAX_LENGTH)
+  body?: string;
+}
+
+export class BuyerMessageDto extends TrackQueryDto {
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(MESSAGE_MAX_LENGTH)
+  body?: string;
+}
+
+export class MarkMessagesReadDto {
+  /** Buyer messages the admin has on screen */
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsUUID('all', { each: true })
+  ids: string[];
 }

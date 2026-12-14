@@ -11,6 +11,8 @@ const setup = (getOrigin: () => Promise<unknown>) =>
     {} as never,
     {} as never,
     { get: vi.fn((key: string) => (key === 'STORE_ADDRESS' ? 'Env address' : undefined)) } as never,
+    {} as never,
+    {} as never,
   );
 
 describe('storeInfo', () => {
