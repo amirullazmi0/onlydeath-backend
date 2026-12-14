@@ -1,4 +1,6 @@
 import { Controller, Get, Injectable, Module, Query } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { paymentMode } from '../store/store-config.js';
 import { IsDateString, IsOptional } from 'class-validator';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { OrderStatus } from '../generated/prisma/enums.js';
@@ -25,6 +27,7 @@ export class FinanceService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateways: PaymentGatewaysService,
+    private readonly config: ConfigService,
   ) {}
 
   async summary({ from, to }: FinanceQueryDto) {
@@ -58,7 +61,10 @@ export class FinanceService {
       }),
     ]);
 
+    // Manual transfers land straight in the store's own accounts
+    const manual = paymentMode(this.config) === 'manual';
     return {
+      payment_mode: manual ? 'manual' : 'production',
       received_total: received._sum.chargeTotal ?? 0,
       received_subtotal: (received._sum.chargeTotal ?? 0) - (received._sum.chargeShipping ?? 0),
       received_shipping: received._sum.chargeShipping ?? 0,
@@ -72,8 +78,8 @@ export class FinanceService {
         total: m._sum.grossAmount ?? 0,
         count: m._count._all,
       })),
-      gateway_name: this.gateways.current.name === 'midtrans' ? 'Midtrans' : 'Mayar',
-      gateway_dashboard_url: this.gateways.current.dashboardUrl,
+      gateway_name: manual ? null : this.gateways.current.name === 'midtrans' ? 'Midtrans' : 'Mayar',
+      gateway_dashboard_url: manual ? null : this.gateways.current.dashboardUrl,
     };
   }
 }

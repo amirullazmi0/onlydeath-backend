@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
@@ -21,9 +22,46 @@ import type { MayarWebhook } from './mayar.service.js';
 import type { MidtransNotification } from './midtrans.service.js';
 import { GatewayStatus, PAYMENT_WINDOW_MINUTES, PaymentGatewayName } from './payment-gateway.js';
 import { PaymentGatewaysService } from './payment-gateways.service.js';
-import { CheckoutDto, ManualShipDto, OrderQueryDto, TrackQueryDto } from './dto/order.dto.js';
+import {
+  ApprovePaymentDto,
+  CheckoutDto,
+  ManualShipDto,
+  OrderQueryDto,
+  PaymentProofDto,
+  TrackQueryDto,
+} from './dto/order.dto.js';
+import { ImageKitService } from '../uploads/uploads.controller.js';
+import {
+  manualPaymentWindowHours,
+  paymentMode,
+  shippingMode,
+  StoreSettingsService,
+  type TransferAccount,
+} from '../store/store-config.js';
 
 type Tx = Prisma.TransactionClient;
+
+/** Payments made by bank transfer and checked by an admin, while the gateways are off. */
+export const MANUAL_GATEWAY = 'manual';
+/** transactionStatus values of a manual payment */
+export const MANUAL_STATUS = {
+  AWAITING: 'awaiting_transfer',
+  SUBMITTED: 'proof_submitted',
+  DECLINED: 'proof_declined',
+  APPROVED: 'approved',
+} as const;
+
+/** Transfer accounts and amounts offered at checkout, stored on the payment. */
+export interface TransferInstructions {
+  accounts: {
+    provider: string;
+    number: string;
+    holder: string;
+    currency: Currency;
+    /** Minor units of `currency` */
+    amount: number;
+  }[];
+}
 
 export const STATUS_LABEL: Record<OrderStatus, string> = {
   PENDING_PAYMENT: 'Awaiting Payment',
@@ -45,6 +83,7 @@ const countryName = (code: string) =>
   new Intl.DisplayNames(['en'], { type: 'region' }).of(code) ?? code;
 
 const MIDTRANS_LABELS: Record<string, string> = {
+  manual_transfer: 'Manual Transfer',
   bank_transfer: 'Bank Transfer (VA)',
   echannel: 'Mandiri Bill',
   credit_card: 'Credit / Debit Card',
@@ -112,6 +151,8 @@ export class OrdersService {
     private readonly fx: FxService,
     private readonly mail: MailService,
     private readonly config: ConfigService,
+    private readonly imagekit: ImageKitService,
+    private readonly settings: StoreSettingsService,
   ) {}
 
   // ---------- Buyer ----------
@@ -165,6 +206,16 @@ export class OrdersService {
     const chargeTotal =
       lines.reduce((sum, l) => sum + toIdr(unitPrice(l)) * l.quantity, 0) + chargeShipping;
     const orderNo = this.generateOrderNo();
+    const total = subtotal + rate.price;
+
+    const manual = paymentMode(this.config) === 'manual';
+    const settings = manual ? await this.settings.get() : null;
+    const instructions = settings
+      ? this.transferInstructions(settings.accounts, currency, total, chargeTotal)
+      : null;
+    const paymentDueAt = manual
+      ? new Date(Date.now() + manualPaymentWindowHours(this.config) * 60 * 60 * 1000)
+      : null;
 
     const order = await this.prisma.$transaction(async (tx) => {
       for (const { product, size, quantity } of lines) {
@@ -208,7 +259,8 @@ export class OrdersService {
           currency,
           subtotal,
           shippingCost: rate.price,
-          total: subtotal + rate.price,
+          total,
+          paymentDueAt,
           exchangeRate: fxRate,
           discountTotal,
           chargeShipping,
@@ -229,10 +281,26 @@ export class OrdersService {
             })),
           },
           logs: { create: { status: OrderStatus.PENDING_PAYMENT, note: 'Order placed' } },
+          // Created with the order so a crash cannot leave it without a way to pay
+          ...(instructions && {
+            payment: {
+              create: {
+                gateway: MANUAL_GATEWAY,
+                grossAmount: chargeTotal,
+                transactionStatus: MANUAL_STATUS.AWAITING,
+                instructions: instructions as unknown as Prisma.InputJsonValue,
+              },
+            },
+          }),
         },
         include: { items: true },
       });
     });
+
+    if (settings && instructions) {
+      this.sendPaymentRequest(order, { instructions, whatsapp: settings.whatsapp, email: settings.contactEmail });
+      return { order_no: orderNo, payment_url: null, payment_mode: 'manual' as const };
+    }
 
     try {
       const gateway = this.gateways.current;
@@ -264,7 +332,7 @@ export class OrdersService {
       });
       this.sendPaymentRequest(order);
 
-      return { order_no: orderNo, payment_url: payment.paymentUrl };
+      return { order_no: orderNo, payment_url: payment.paymentUrl, payment_mode: 'production' as const };
     } catch (err) {
       await this.prisma.$transaction((tx) =>
         this.closeUnpaid(tx, order.id, OrderStatus.CANCELLED, 'Payment could not be created'),
@@ -291,6 +359,22 @@ export class OrdersService {
   async cancel(dto: TrackQueryDto) {
     const order = await this.findForBuyer(dto);
     this.assertStatus(order.status, [OrderStatus.PENDING_PAYMENT]);
+
+    if (order.payment?.gateway === MANUAL_GATEWAY) {
+      const result = await this.closeManual(order.id, OrderStatus.CANCELLED, 'Cancelled by buyer');
+      if (result === 'under_review') {
+        throw new ConflictException(
+          'Your payment proof is being reviewed. Message us in the chat or on WhatsApp to cancel.',
+        );
+      }
+      if (result === 'closed') {
+        this.notifyStatus(
+          { ...order, status: OrderStatus.CANCELLED },
+          'Your order has been cancelled. If you already transferred, message us in the chat or on WhatsApp and we will refund you.',
+        );
+      }
+      return { order_no: order.orderNo, cart_items: await this.toCartItems(order) };
+    }
 
     if (order.payment?.gatewayRef) {
       const gateway = this.gateways.get(order.payment.gateway);
@@ -397,6 +481,9 @@ export class OrdersService {
         availability: i.availability,
       })),
       logs: order.logs.map((l) => ({ status: l.status, note: l.note, created_at: l.createdAt })),
+      payment_mode: order.payment?.gateway === MANUAL_GATEWAY ? 'manual' : 'production',
+      manual_payment: this.manualPaymentView(order),
+      contact: await this.contact(),
       // Lets the buyer go back to the payment page if they left before paying
       payment:
         order.status === OrderStatus.PENDING_PAYMENT && order.payment?.redirectUrl
@@ -404,6 +491,47 @@ export class OrdersService {
           : null,
       tracking,
     };
+  }
+
+  // ---------- Manual transfer (buyer) ----------
+
+  /**
+   * Buyer uploads the transfer receipt. It can be replaced while the order waits
+   * for payment; the order then stays open until an admin reviews it.
+   */
+  async submitPaymentProof(dto: PaymentProofDto, file: Express.Multer.File) {
+    const order = await this.findForBuyer(dto);
+    this.assertManualPending(order);
+    const { url } = await this.imagekit.upload(file);
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Re-checked under the row lock: the expiry job or an admin may have acted meanwhile
+      const current = await this.lockOrder(tx, order.id);
+      this.assertManualPending(current);
+      // A declined receipt restarts the window, so this only refuses buyers who never sent one in time
+      if (current.paymentDueAt && current.paymentDueAt < new Date()) {
+        throw new BadRequestException(
+          'The payment deadline has passed. Message us in the chat or on WhatsApp if you already transferred.',
+        );
+      }
+      await tx.payment.update({
+        where: { orderId: order.id },
+        data: {
+          proofUrl: url,
+          proofNote: dto.note || null,
+          proofSubmittedAt: new Date(),
+          transactionStatus: MANUAL_STATUS.SUBMITTED,
+          reviewNote: null,
+        },
+      });
+      await tx.orderStatusLog.create({
+        data: { orderId: order.id, status: OrderStatus.PENDING_PAYMENT, note: 'Payment proof submitted' },
+      });
+      return current;
+    });
+
+    this.notifyAdmin(updated, 'Payment proof submitted', dto.note);
+    return { order_no: order.orderNo, status: MANUAL_STATUS.SUBMITTED };
   }
 
   // ---------- Mayar webhook ----------
@@ -517,10 +645,23 @@ export class OrdersService {
    */
   @Cron('* * * * *')
   async expireStaleOrders() {
+    const now = new Date();
     const orders = await this.prisma.order.findMany({
       where: {
         status: OrderStatus.PENDING_PAYMENT,
-        createdAt: { lt: new Date(Date.now() - STALE_ORDER_MS) },
+        OR: [
+          // Gateway orders: the fixed payment window
+          { paymentDueAt: null, createdAt: { lt: new Date(now.getTime() - STALE_ORDER_MS) } },
+          // Manual transfers: their own deadline, unless a proof is waiting for review
+          {
+            paymentDueAt: { lt: now },
+            payment: {
+              is: {
+                OR: [{ transactionStatus: null }, { transactionStatus: { not: MANUAL_STATUS.SUBMITTED } }],
+              },
+            },
+          },
+        ],
       },
       orderBy: { createdAt: 'asc' },
       take: STALE_ORDER_BATCH,
@@ -529,6 +670,11 @@ export class OrdersService {
 
     for (const order of orders) {
       try {
+        if (order.payment?.gateway === MANUAL_GATEWAY) {
+          const result = await this.closeManual(order.id, OrderStatus.EXPIRED, 'Payment window expired');
+          if (result === 'closed') this.notifyExpired(order, true);
+          continue;
+        }
         const ref = order.payment?.gatewayRef;
         const gateway = order.payment && this.gateways.get(order.payment.gateway);
         const status = gateway && ref ? await gateway.getStatus(ref) : null;
@@ -564,7 +710,11 @@ export class OrdersService {
     const [items, total] = await Promise.all([
       this.prisma.order.findMany({
         where,
-        include: { items: true, payment: { select: { paymentType: true } } },
+        include: {
+          items: true,
+          payment: { select: { paymentType: true, gateway: true, transactionStatus: true } },
+          _count: { select: { messages: { where: { sender: 'BUYER', readAt: null } } } },
+        },
         orderBy: { createdAt: 'desc' },
         skip: (query.page - 1) * query.limit,
         take: query.limit,
@@ -606,8 +756,11 @@ export class OrdersService {
     const order = await this.detail(id);
     this.assertStatus(order.status, [OrderStatus.CONFIRMED]);
 
+    // Biteship books the pickup only for domestic orders in production; the rest is entered by hand
+    const booked =
+      order.shippingType === ShippingType.DOMESTIC && shippingMode(this.config) === 'production';
     let data: Prisma.OrderUpdateInput;
-    if (order.shippingType === ShippingType.DOMESTIC) {
+    if (booked) {
       const shipment = await this.biteship.createOrder({
         referenceId: order.orderNo,
         origin: await this.shipping.requireOrigin(),
@@ -649,7 +802,6 @@ export class OrdersService {
 
     const waybill = data.waybill as string | null | undefined;
     // A Biteship booking only schedules the pickup; the webhook reports the real handover
-    const domestic = order.shippingType === ShippingType.DOMESTIC;
     const updated = await this.prisma.order.update({
       where: { id },
       data: {
@@ -659,7 +811,7 @@ export class OrdersService {
         logs: {
           create: {
             status: OrderStatus.SHIPPED,
-            note: `${domestic ? 'Courier pickup booked' : 'Handed to courier'}${waybill ? `, tracking no. ${waybill}` : ''}`,
+            note: `${booked ? 'Courier pickup booked' : 'Handed to courier'}${waybill ? `, tracking no. ${waybill}` : ''}`,
             actor,
           },
         },
@@ -668,7 +820,7 @@ export class OrdersService {
     });
     this.notifyStatus(
       updated,
-      domestic
+      booked
         ? 'Your courier pickup is booked. We will email you again once the courier has your package.'
         : 'Your order has been handed over to the courier.',
     );
@@ -701,6 +853,84 @@ export class OrdersService {
     this.notifyStatus(
       updated,
       `Reason: ${reason}. Your payment will be refunded by our team; contact us if you need help.`,
+    );
+    return updated;
+  }
+
+  /**
+   * Admin confirms the transfer arrived. A receipt is optional: buyers may send it
+   * by WhatsApp or email, so the admin checks the account mutation, not the upload.
+   */
+  async approvePayment(id: string, dto: ApprovePaymentDto, actor: string) {
+    const paidAt = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const order = await this.lockOrder(tx, id);
+      if (!order) throw new NotFoundException('Order not found');
+      this.assertManualPending(order);
+      this.assertSeenProof(order.payment, dto.seen_proof_url);
+      await tx.payment.update({
+        where: { orderId: id },
+        data: {
+          transactionStatus: MANUAL_STATUS.APPROVED,
+          paymentType: 'manual_transfer',
+          paidAt,
+          reviewNote: null,
+          ...(dto.reference && { transactionId: dto.reference }),
+        },
+      });
+      await tx.order.update({
+        where: { id },
+        data: {
+          status: OrderStatus.PAID,
+          paidAt,
+          paymentDueAt: null,
+          logs: {
+            create: {
+              status: OrderStatus.PAID,
+              note: `Transfer verified${dto.reference ? `, ref. ${dto.reference}` : ''}`,
+              actor,
+            },
+          },
+        },
+      });
+    });
+
+    const updated = await this.detail(id);
+    await this.sendInvoice(updated, 'manual_transfer', paidAt);
+    return updated;
+  }
+
+  /** The receipt does not match a transfer; the buyer gets a fresh window to send a new one. */
+  async declinePayment(id: string, reason: string, actor: string, seenProofUrl?: string | null) {
+    const hours = manualPaymentWindowHours(this.config);
+    await this.prisma.$transaction(async (tx) => {
+      const order = await this.lockOrder(tx, id);
+      if (!order) throw new NotFoundException('Order not found');
+      this.assertManualPending(order);
+      if (order.payment?.transactionStatus !== MANUAL_STATUS.SUBMITTED) {
+        throw new BadRequestException('There is no payment proof waiting for review');
+      }
+      this.assertSeenProof(order.payment, seenProofUrl);
+      const fresh = new Date(Date.now() + hours * 60 * 60 * 1000);
+      await tx.payment.update({
+        where: { orderId: id },
+        data: { transactionStatus: MANUAL_STATUS.DECLINED, reviewNote: reason },
+      });
+      await tx.order.update({
+        where: { id },
+        data: {
+          paymentDueAt: order.paymentDueAt && order.paymentDueAt > fresh ? order.paymentDueAt : fresh,
+          logs: {
+            create: { status: OrderStatus.PENDING_PAYMENT, note: `Payment proof declined: ${reason}`, actor },
+          },
+        },
+      });
+    });
+
+    const updated = await this.detail(id);
+    this.notifyStatus(
+      updated,
+      `We could not verify your transfer receipt. Reason: ${reason}. Please upload a new receipt within ${hours} hours, or message us in the chat.`,
     );
     return updated;
   }
@@ -742,6 +972,140 @@ export class OrdersService {
   }
 
   // ---------- helpers ----------
+
+  /**
+   * Accounts a buyer can transfer to, with the amount in each account's currency.
+   * Indonesian orders pay IDR; buyers abroad may pay USD accounts the order total,
+   * or IDR accounts the converted charge.
+   */
+  private transferInstructions(
+    configured: TransferAccount[],
+    currency: Currency,
+    total: number,
+    chargeTotal: number,
+  ): TransferInstructions {
+    const accounts = configured
+      .filter((a) => currency === Currency.USD || a.currency === Currency.IDR)
+      .map((a) => ({
+        ...a,
+        currency: a.currency as Currency,
+        amount: a.currency === Currency.USD ? total : chargeTotal,
+      }));
+    if (accounts.length === 0) {
+      throw new ServiceUnavailableException(
+        'Payment by transfer is not set up yet, please contact us to order',
+      );
+    }
+    return { accounts };
+  }
+
+  private manualPaymentView(order: OrderDetail) {
+    const p = order.payment;
+    if (p?.gateway !== MANUAL_GATEWAY) return null;
+    const pending = order.status === OrderStatus.PENDING_PAYMENT;
+    return {
+      status: p.transactionStatus,
+      // Account numbers only matter while the buyer still has to pay
+      accounts: pending ? ((p.instructions as unknown as TransferInstructions | null)?.accounts ?? []) : [],
+      due_at: pending ? order.paymentDueAt : null,
+      proof_url: p.proofUrl,
+      proof_note: p.proofNote,
+      proof_submitted_at: p.proofSubmittedAt,
+      review_note: p.reviewNote,
+    };
+  }
+
+  /** Locks the order row so proof uploads, reviews and expiry run one at a time. */
+  private async lockOrder(tx: Tx, id: string) {
+    await tx.$queryRaw`SELECT 1 FROM "orders" WHERE "id" = ${id}::uuid FOR UPDATE`;
+    return tx.order.findUnique({ where: { id }, include: { items: true, payment: true } });
+  }
+
+  private assertManualPending(
+    order: { status: OrderStatus; payment: { gateway: string } | null } | null,
+  ): asserts order is NonNullable<typeof order> {
+    if (!order) throw new NotFoundException('Order not found');
+    if (order.payment?.gateway !== MANUAL_GATEWAY) {
+      throw new BadRequestException('This order is not paid by manual transfer');
+    }
+    if (order.status !== OrderStatus.PENDING_PAYMENT) {
+      throw new BadRequestException(
+        `This order is ${STATUS_LABEL[order.status].toLowerCase()}. Message us in the chat or on WhatsApp if you already transferred.`,
+      );
+    }
+  }
+
+  /** Refuses a review decision made on a receipt the buyer has since replaced. */
+  private assertSeenProof(payment: { proofUrl: string | null } | null, seen: string | null | undefined) {
+    if (seen === undefined) return;
+    if ((payment?.proofUrl ?? null) !== seen) {
+      throw new ConflictException('The buyer sent a new receipt, reload the order and check it first');
+    }
+  }
+
+  /**
+   * Closes an unpaid manual order unless a receipt is waiting for review, or (for
+   * expiry) a declined receipt gave the buyer more time since the job read it.
+   */
+  private closeManual(orderId: string, status: OrderStatus, note: string) {
+    return this.prisma.$transaction(async (tx): Promise<'closed' | 'under_review' | 'skipped'> => {
+      const order = await this.lockOrder(tx, orderId);
+      if (order?.status !== OrderStatus.PENDING_PAYMENT) return 'skipped';
+      if (order.payment?.transactionStatus === MANUAL_STATUS.SUBMITTED) return 'under_review';
+      if (status === OrderStatus.EXPIRED && order.paymentDueAt && order.paymentDueAt > new Date()) {
+        return 'skipped';
+      }
+      return (await this.closeUnpaid(tx, orderId, status, note)) ? 'closed' : 'skipped';
+    });
+  }
+
+  private formatDate(d: Date) {
+    return d.toLocaleString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'Asia/Jakarta',
+      timeZoneName: 'short',
+    });
+  }
+
+  /** WhatsApp and email shown to buyers, from admin settings. */
+  private async contact() {
+    const s = await this.settings.get();
+    return { whatsapp: s.whatsapp, email: s.contactEmail };
+  }
+
+  /**
+   * Tells the admins about something a buyer did, at the email set in admin
+   * settings. Fire-and-forget: the buyer's action already succeeded.
+   */
+  notifyAdmin(
+    order: { id: string; orderNo: string; customerName: string; customerEmail: string },
+    title: string,
+    note?: string | null,
+  ) {
+    this.settings
+      .get()
+      .then(({ notifyEmail }) => {
+        if (!notifyEmail) return;
+        this.mail.sendInBackground(notifyEmail, `${title}: ${order.orderNo}`, 'admin-notice', {
+          title,
+          orderNo: order.orderNo,
+          customerName: order.customerName,
+          customerEmail: order.customerEmail,
+          note,
+          adminUrl: `${this.feUrl()}/admin/orders/${order.id}`,
+        });
+      })
+      .catch((err: Error) => this.logger.warn(`Could not notify admins about ${order.orderNo}: ${err.message}`));
+  }
+
+  /** FE_URL may list several origins for CORS; the first is the public site. */
+  feUrl() {
+    return this.config.getOrThrow<string>('FE_URL').split(',')[0];
+  }
 
   private async markDelivered(order: OrderDetail, actor: string) {
     const updated = await this.prisma.order.update({
@@ -895,15 +1259,23 @@ export class OrdersService {
       discountTotal: order.discountTotal ? `- ${m(order.discountTotal)}` : null,
       shippingCost: m(order.shippingCost),
       total: m(order.total),
-      // International buyers are charged the IDR equivalent by the payment gateway
-      chargedIdr: order.currency === Currency.USD ? money(order.chargeTotal, Currency.IDR) : null,
+      // International buyers are charged the IDR equivalent by the payment gateway; a manual
+      // transfer may have been paid in USD, so no IDR charge is claimed for it
+      chargedIdr:
+        order.currency === Currency.USD && paymentType !== 'manual_transfer'
+          ? money(order.chargeTotal, Currency.IDR)
+          : null,
       trackUrl: this.trackUrl(order.orderNo),
       invoiceUrl: this.invoiceUrl(order.orderNo, order.customerEmail),
     });
   }
 
-  private sendPaymentRequest(order: Prisma.OrderGetPayload<{ include: { items: true } }>) {
+  private sendPaymentRequest(
+    order: Prisma.OrderGetPayload<{ include: { items: true } }>,
+    manual?: { instructions: TransferInstructions; whatsapp: string | null; email: string | null },
+  ) {
     const m = (n: number) => money(n, order.currency);
+    const instructions = manual?.instructions;
     const params = new URLSearchParams({ order_no: order.orderNo, email: order.customerEmail });
     const url = `${this.config.getOrThrow('FE_URL')}/track?${params}`;
 
@@ -925,6 +1297,11 @@ export class OrdersService {
         total: m(order.total),
         chargedIdr: order.currency === Currency.USD ? money(order.chargeTotal, Currency.IDR) : null,
         paymentMinutes: PAYMENT_WINDOW_MINUTES,
+        manual: !!instructions,
+        dueAt: order.paymentDueAt && this.formatDate(order.paymentDueAt),
+        accounts: instructions?.accounts.map((a) => ({ ...a, amount: money(a.amount, a.currency) })),
+        whatsappUrl: manual?.whatsapp && `https://wa.me/${manual.whatsapp}`,
+        storeEmail: manual?.email,
         payUrl: url,
         // Only opens a confirmation: mail scanners follow every link they see
         cancelUrl: `${url}&action=cancel`,
@@ -932,10 +1309,12 @@ export class OrdersService {
     );
   }
 
-  private notifyExpired(order: Prisma.OrderGetPayload<object>) {
+  private notifyExpired(order: Prisma.OrderGetPayload<object>, manual = false) {
     this.notifyStatus(
       { ...order, status: OrderStatus.EXPIRED },
-      `The ${PAYMENT_WINDOW_MINUTES}-minute payment window has ended, so this order was cancelled and no payment was taken. You can place a new order anytime.`,
+      manual
+        ? 'The payment deadline has passed without a transfer receipt, so this order was cancelled. If you already transferred, message us in the chat or on WhatsApp and we will sort it out.'
+        : `The ${PAYMENT_WINDOW_MINUTES}-minute payment window has ended, so this order was cancelled and no payment was taken. You can place a new order anytime.`,
     );
   }
 

@@ -163,6 +163,23 @@ model StoreOrigin {
   @@map("store_origin")
 }
 
+// Contact and manual payment details, edited from admin settings. Single row; empty
+// fields fall back to the STORE_* / MANUAL_PAYMENT_* env.
+model StoreSetting {
+  id               Int      @id @default(1)
+  /// WhatsApp number buyers chat with, digits with country code (6281...)
+  whatsapp         String?  @db.VarChar(30)
+  /// Shown to buyers as the store's email
+  contactEmail     String?  @map("contact_email") @db.VarChar(255)
+  /// Receives payment proofs and buyer messages
+  notifyEmail      String?  @map("notify_email") @db.VarChar(255)
+  /// [{ provider, number, holder, currency }] for manual transfers
+  transferAccounts Json     @default("[]") @map("transfer_accounts")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  @@map("store_settings")
+}
+
 enum Currency {
   IDR
   USD
@@ -216,6 +233,8 @@ model Order {
   chargeTotal    Int          @map("charge_total")
   chargeShipping Int          @map("charge_shipping")
   rejectReason   String?      @map("reject_reason") @db.Text
+  /// Manual transfers only: the order expires after this unless proof is waiting for review
+  paymentDueAt   DateTime?    @map("payment_due_at")
   biteshipId     String?      @map("biteship_id") @db.VarChar(255)
   waybill        String?      @db.VarChar(255)
   trackingId     String?      @map("tracking_id") @db.VarChar(255)
@@ -226,9 +245,10 @@ model Order {
   createdAt      DateTime     @default(now()) @map("created_at")
   updatedAt      DateTime     @updatedAt @map("updated_at")
 
-  items   OrderItem[]
-  payment Payment?
-  logs    OrderStatusLog[]
+  items    OrderItem[]
+  payment  Payment?
+  logs     OrderStatusLog[]
+  messages OrderMessage[]
 
   @@index([status, createdAt])
   @@map("orders")
@@ -261,7 +281,7 @@ model OrderItem {
 model Payment {
   id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   orderId           String    @unique @map("order_id") @db.Uuid
-  /// "mayar" or "midtrans": the gateway this payment was created with
+  /// "mayar", "midtrans" or "manual" (bank transfer verified by an admin)
   gateway           String    @db.VarChar(20)
   /// Id the gateway's status API takes: Mayar payment request id, or our order number on Midtrans
   gatewayRef        String?   @map("gateway_ref") @db.VarChar(255)
@@ -272,6 +292,13 @@ model Payment {
   transactionStatus String?   @map("transaction_status") @db.VarChar(50)
   grossAmount       Int       @map("gross_amount")
   rawNotification   Json?     @map("raw_notification")
+  /// Manual transfers: the accounts and amounts offered at checkout, kept even if the env changes
+  instructions      Json?
+  proofUrl          String?   @map("proof_url") @db.Text
+  proofNote         String?   @map("proof_note") @db.Text
+  proofSubmittedAt  DateTime? @map("proof_submitted_at")
+  /// Why the admin declined the last proof, shown to the buyer
+  reviewNote        String?   @map("review_note") @db.Text
   paidAt            DateTime? @map("paid_at")
   createdAt         DateTime  @default(now()) @map("created_at")
   updatedAt         DateTime  @updatedAt @map("updated_at")
@@ -294,4 +321,28 @@ model OrderStatusLog {
 
   @@index([orderId, createdAt])
   @@map("order_status_logs")
+}
+
+enum MessageSender {
+  BUYER
+  ADMIN
+}
+
+// In-app chat between the buyer (order number + email) and the admins, one thread per order.
+model OrderMessage {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId       String        @map("order_id") @db.Uuid
+  sender        MessageSender
+  body          String        @db.Text
+  attachmentUrl String?       @map("attachment_url") @db.Text
+  /// Admin email for ADMIN messages
+  actor         String?       @db.VarChar(255)
+  /// When the other side saw it
+  readAt        DateTime?     @map("read_at")
+  createdAt     DateTime      @default(now()) @map("created_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("order_messages")
 }
