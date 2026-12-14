@@ -16,6 +16,7 @@ import { ShippingModule } from './shipping/shipping.module.js';
 import { OrdersModule } from './orders/orders.module.js';
 import { DashboardModule } from './dashboard/dashboard.module.js';
 import { FinanceModule } from './finance/finance.module.js';
+import { StoreModule } from './store/store-config.js';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard.js';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor.js';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter.js';
@@ -40,6 +41,7 @@ import { AppService } from './app.service.js';
     OrdersModule,
     DashboardModule,
     FinanceModule,
+    StoreModule,
   ],
   controllers: [AppController],
   providers: [
