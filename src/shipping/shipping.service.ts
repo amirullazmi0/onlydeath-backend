@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { Currency, PreOrderMode, ProductAvailability } from '../generated/prisma/enums.js';
+import { Currency, PreOrderMode, ProductAvailability, ShippingRateMode } from '../generated/prisma/enums.js';
 import { BiteshipService, CourierRate } from './biteship.service.js';
 import { FxService } from '../fx/fx.service.js';
 import { activeDiscountPct, applyDiscount } from '../products/pricing.js';
@@ -124,7 +124,7 @@ export class ShippingService {
 
   /**
    * Indonesia uses live Biteship rates; every other country uses the admin's
-   * shipping zones (base + per started kg).
+   * shipping zones: base + per started kg, or first item + each additional item.
    */
   async quote(
     dest: { country_code: string; area_id?: string; postal_code: string },
@@ -150,23 +150,30 @@ export class ShippingService {
 
     const grams = lines.reduce((sum, l) => sum + l.product.weightGram * l.quantity, 0);
     const kg = Math.max(1, Math.ceil(grams / 1000));
+    const items = Math.max(1, lines.reduce((sum, l) => sum + l.quantity, 0));
     const zones = await this.prisma.shippingZone.findMany({
       where: { deletedAt: null, isActive: true, countries: { has: dest.country_code } },
-      orderBy: { baseRateCents: 'asc' },
     });
     if (zones.length === 0) {
       throw new BadRequestException('Sorry, we do not ship to this country yet');
     }
-    return zones.map((z) => ({
-      courier_code: INTERNATIONAL_COURIER,
-      courier_service_code: z.id,
-      courier_name: z.name,
-      courier_service_name: 'International',
-      description: `${kg} kg`,
-      duration: z.etaText,
-      currency: Currency.USD,
-      price: z.baseRateCents + z.perKgRateCents * kg,
-    }));
+    return zones
+      .map((z) => {
+        const perItem = z.rateMode === ShippingRateMode.PER_ITEM;
+        return {
+          courier_code: INTERNATIONAL_COURIER,
+          courier_service_code: z.id,
+          courier_name: z.name,
+          courier_service_name: 'International',
+          description: perItem ? `${items} item${items === 1 ? '' : 's'}` : `${kg} kg`,
+          duration: z.etaText,
+          currency: Currency.USD,
+          price: perItem
+            ? z.baseRateCents + z.perKgRateCents * (items - 1)
+            : z.baseRateCents + z.perKgRateCents * kg,
+        };
+      })
+      .sort((a, b) => a.price - b.price);
   }
 
   /**
@@ -240,6 +247,7 @@ export class ShippingService {
         ...this.toZoneData(dto),
         name: dto.name,
         countries: dto.countries,
+        rateMode: dto.rate_mode ?? ShippingRateMode.PER_KG,
         baseRateCents: dto.base_rate_cents,
         perKgRateCents: dto.per_kg_rate_cents,
         etaText: dto.eta_text,
@@ -248,7 +256,15 @@ export class ShippingService {
   }
 
   async updateZone(id: string, dto: UpdateShippingZoneDto) {
-    await this.findZone(id);
+    const zone = await this.findZone(id);
+    // Both prices mean something else in the other mode, so a mode switch must restate them
+    if (
+      dto.rate_mode !== undefined &&
+      dto.rate_mode !== zone.rateMode &&
+      (dto.base_rate_cents == null || dto.per_kg_rate_cents == null)
+    ) {
+      throw new BadRequestException('Send both prices when changing how shipping is charged');
+    }
     return this.prisma.shippingZone.update({ where: { id }, data: this.toZoneData(dto) });
   }
 
@@ -270,6 +286,7 @@ export class ShippingService {
     return {
       name: dto.name,
       countries: dto.countries,
+      rateMode: dto.rate_mode,
       baseRateCents: dto.base_rate_cents,
       perKgRateCents: dto.per_kg_rate_cents,
       etaText: dto.eta_text,

@@ -91,3 +91,100 @@ describe('ShippingService.assertDomesticAddress', () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe('ShippingService international zone pricing', () => {
+  const tee = { product: { name: 'Tee', price: 100, weightGram: 300 }, quantity: 1, discountPct: 0 };
+  const hoodie = { product: { name: 'Hoodie', price: 300, weightGram: 800 }, quantity: 1, discountPct: 0 };
+  const perItem = { id: 'item', name: 'US flat', rateMode: 'PER_ITEM', baseRateCents: 2500, perKgRateCents: 1500, etaText: '7-14 days' };
+  const perKg = { id: 'kg', name: 'US weight', rateMode: 'PER_KG', baseRateCents: 2500, perKgRateCents: 1500, etaText: '7-14 days' };
+
+  const quote = (zones: object[], lines: object[]) => {
+    const prisma = { shippingZone: { findMany: vi.fn(async () => zones) } };
+    const service = new ShippingService(prisma as never, {} as never, {} as never);
+    return service.quote({ country_code: 'US', postal_code: '10001' }, lines as never);
+  };
+
+  it('charges the first item price for a single item', async () => {
+    const [rate] = await quote([perItem], [tee]);
+    expect(rate).toMatchObject({ price: 2500, description: '1 item' });
+  });
+
+  it('adds the extra price for every additional item, counting quantities', async () => {
+    // 2 tees + 1 hoodie = 3 items: 25 + 15 + 15
+    const [rate] = await quote([perItem], [{ ...tee, quantity: 2 }, hoodie]);
+    expect(rate).toMatchObject({ price: 5500, description: '3 items' });
+  });
+
+  it('keeps per-kg zones on weight (1.4 kg counts as 2 kg)', async () => {
+    const [rate] = await quote([perKg], [{ ...tee, quantity: 2 }, hoodie]);
+    expect(rate).toMatchObject({ price: 2500 + 1500 * 2, description: '2 kg' });
+  });
+
+  it('treats zones saved before rate modes as per kg', async () => {
+    const legacy = { ...perKg, rateMode: undefined };
+    const [rate] = await quote([legacy], [tee]);
+    expect(rate.price).toBe(4000);
+  });
+
+  it('lists the cheapest option first by the computed price', async () => {
+    // 3 items: per item = 5500, per kg (0.9 kg -> 1 kg) = 4000
+    const rates = await quote([perItem, perKg], [{ ...tee, quantity: 3 }]);
+    expect(rates.map((r) => r.courier_service_code)).toEqual(['kg', 'item']);
+  });
+});
+
+describe('ShippingService zone admin', () => {
+  const stored = { id: 'z', rateMode: 'PER_KG', baseRateCents: 2500, perKgRateCents: 1500, deletedAt: null };
+  const admin = () => {
+    const prisma = {
+      shippingZone: {
+        findFirst: vi.fn(async () => stored),
+        create: vi.fn(async (args: { data: object }) => args.data),
+        update: vi.fn(async (args: { data: object }) => args.data),
+      },
+    };
+    return { prisma, service: new ShippingService(prisma as never, {} as never, {} as never) };
+  };
+  const base = { name: 'US', countries: ['US'], base_rate_cents: 2500, per_kg_rate_cents: 1500, eta_text: '7 days' };
+
+  it('creates per-kg zones when no mode is sent', async () => {
+    const { service, prisma } = admin();
+    await service.createZone(base as never);
+    expect(prisma.shippingZone.create.mock.calls[0][0].data).toMatchObject({ rateMode: 'PER_KG' });
+  });
+
+  it('creates per-item zones', async () => {
+    const { service, prisma } = admin();
+    await service.createZone({ ...base, rate_mode: 'PER_ITEM' } as never);
+    expect(prisma.shippingZone.create.mock.calls[0][0].data).toMatchObject({ rateMode: 'PER_ITEM' });
+  });
+
+  it('keeps the mode on a partial update without rate_mode', async () => {
+    const { service, prisma } = admin();
+    await service.updateZone('z', { base_rate_cents: 3000 } as never);
+    expect(prisma.shippingZone.update.mock.calls[0][0].data).toMatchObject({ rateMode: undefined, baseRateCents: 3000 });
+  });
+
+  it('refuses a mode switch that does not restate both prices', async () => {
+    const { service, prisma } = admin();
+    await expect(service.updateZone('z', { rate_mode: 'PER_ITEM' } as never)).rejects.toThrow('Send both prices');
+    await expect(
+      service.updateZone('z', { rate_mode: 'PER_ITEM', base_rate_cents: 2500 } as never),
+    ).rejects.toThrow('Send both prices');
+    await expect(
+      service.updateZone('z', { rate_mode: 'PER_ITEM', base_rate_cents: null, per_kg_rate_cents: 1500 } as never),
+    ).rejects.toThrow('Send both prices');
+    expect(prisma.shippingZone.update).not.toHaveBeenCalled();
+  });
+
+  it('accepts a mode switch with both prices', async () => {
+    const { service, prisma } = admin();
+    await service.updateZone('z', { rate_mode: 'PER_ITEM', base_rate_cents: 2500, per_kg_rate_cents: 1500 } as never);
+    expect(prisma.shippingZone.update.mock.calls[0][0].data).toMatchObject({ rateMode: 'PER_ITEM' });
+  });
+
+  it('allows resending the current mode alone', async () => {
+    const { service } = admin();
+    await expect(service.updateZone('z', { rate_mode: 'PER_KG' } as never)).resolves.toBeDefined();
+  });
+});

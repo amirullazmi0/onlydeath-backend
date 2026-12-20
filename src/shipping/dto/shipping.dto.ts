@@ -1,9 +1,10 @@
-import { PartialType } from '@nestjs/mapped-types';
+import { OmitType, PartialType } from '@nestjs/mapped-types';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
   IsBoolean,
+  IsEnum,
   IsInt,
   IsISO31661Alpha2,
   IsNotEmpty,
@@ -14,8 +15,10 @@ import {
   Max,
   Min,
   MinLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
+import { ShippingRateMode } from '../../generated/prisma/enums.js';
 
 export const POSTAL_CODE_REGEX = /^[A-Za-z0-9 -]{3,10}$/;
 
@@ -102,12 +105,17 @@ export class CreateShippingZoneDto {
   @IsISO31661Alpha2({ each: true })
   countries: string[];
 
-  /** USD cents */
+  /** PER_KG (default) or PER_ITEM. Omit to keep the current mode; null is refused. */
+  @ValidateIf((_, v) => v !== undefined)
+  @IsEnum(ShippingRateMode)
+  rate_mode?: ShippingRateMode;
+
+  /** USD cents: fixed fee (PER_KG) or first item (PER_ITEM) */
   @IsInt()
   @Min(0)
   base_rate_cents: number;
 
-  /** USD cents per started kg */
+  /** USD cents per started kg (PER_KG) or per additional item (PER_ITEM) */
   @IsInt()
   @Min(0)
   per_kg_rate_cents: number;
@@ -121,4 +129,9 @@ export class CreateShippingZoneDto {
   is_active?: boolean;
 }
 
-export class UpdateShippingZoneDto extends PartialType(CreateShippingZoneDto) {}
+// PartialType marks every field @IsOptional, which also lets null through; rate_mode keeps its own rule
+export class UpdateShippingZoneDto extends PartialType(OmitType(CreateShippingZoneDto, ['rate_mode'] as const)) {
+  @ValidateIf((_, v) => v !== undefined)
+  @IsEnum(ShippingRateMode)
+  rate_mode?: ShippingRateMode;
+}

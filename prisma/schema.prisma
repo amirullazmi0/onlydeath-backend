@@ -136,10 +136,18 @@ enum ShippingType {
 }
 
 // International rates (USD cents) for countries outside Biteship coverage (non-ID).
+// PER_KG: base_rate_cents + per_kg_rate_cents x started kg.
+// PER_ITEM: base_rate_cents for the first item + per_kg_rate_cents for each additional item.
+enum ShippingRateMode {
+  PER_KG
+  PER_ITEM
+}
+
 model ShippingZone {
   id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name           String    @db.VarChar(255)
   countries      String[]  @db.VarChar(2)
+  rateMode       ShippingRateMode @default(PER_KG) @map("rate_mode")
   baseRateCents  Int       @map("base_rate_cents")
   perKgRateCents Int       @map("per_kg_rate_cents")
   etaText        String    @map("eta_text") @db.VarChar(100)
